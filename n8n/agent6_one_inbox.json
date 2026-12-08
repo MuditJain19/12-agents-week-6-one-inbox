@@ -1,0 +1,429 @@
+{
+  "name": "Agent 6: One Inbox (multi-account triage)",
+  "nodes": [
+    {
+      "id": "f1f06b53-a048-44dd-9226-88567bc11972",
+      "name": "Run triage",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "823a4938-8003-483d-9834-d945da133ec8",
+      "name": "Read your Confirm-Scam labels",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        224,
+        0
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "agent6_owner_labels"
+        },
+        "returnAll": true
+      },
+      "executeOnce": true,
+      "alwaysOutputData": true
+    },
+    {
+      "id": "a643a612-3bf0-4c0f-8f02-a646549b67a5",
+      "name": "Read the 3 mock mailboxes",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        448,
+        0
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "agent6_mock_mailboxes"
+        },
+        "returnAll": true
+      },
+      "executeOnce": true
+    },
+    {
+      "id": "3d884037-3e15-4a19-a842-5717b05f493d",
+      "name": "Merge accounts + free rules",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        672,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Agent 6: One Inbox (12 Agents in 12 Weeks). Full library with tests: agent/core.js in the repo.\nconst CATS = ['reply', 'important', 'fyi', 'junk', 'scam'];\nconst LABEL = { reply: 'Agent/Reply', important: 'Agent/Important', fyi: 'Agent/FYI', junk: 'Agent/Junk', scam: 'Agent/Scam?' };\nconst ms = s => Date.parse(s);\nconst domainOf = e => String(e).split('@')[1] || '';\n\n// ---------- 1. merge all accounts, drop duplicates, spot people writing to several accounts ----------\nfunction mergeAccounts(emails) {\n  const byKey = new Map();\n  const merged = [];\n  for (const e of emails) {\n    const key = e.message_key || [e.from_email, e.subject, e.received_at].join('|');\n    if (byKey.has(key)) { // same email reached another account: keep one, remember every account it reached\n      const first = byKey.get(key);\n      first.accounts.push(e.account);\n      first.copies.push({ id: e.id, account: e.account, known_sender: !!e.known_sender });\n      first.known_sender = first.known_sender || !!e.known_sender;\n      continue;\n    }\n    const m = { ...e, accounts: [e.account], copies: [{ id: e.id, account: e.account, known_sender: !!e.known_sender }] };\n    byKey.set(key, m); merged.push(m);\n  }\n  // a sender who wrote separate emails to more than one of your accounts is often chasing you (or a scammer)\n  const accountsBySender = new Map();\n  merged.forEach(m => { const s = accountsBySender.get(m.from_email) || new Set(); m.accounts.forEach(a => s.add(a)); accountsBySender.set(m.from_email, s); });\n  // senders that also sit in an inbox (not spam) somewhere: helps spot real mail that landed in spam\n  const inboxSenders = new Set(merged.filter(m => m.folder === 'inbox').map(m => m.from_email));\n  merged.forEach(m => {\n    const n = accountsBySender.get(m.from_email).size;\n    m.wrote_to_accounts = n;\n    m.sender_also_in_inbox = m.folder === 'spam' && inboxSenders.has(m.from_email);\n    // reply from the account the sender already knows; otherwise the first one it reached\n    const home = m.copies.find(c => c.known_sender) || m.copies[0];\n    m.reply_from = home.account; m.reply_copy_id = home.id;\n  });\n  return { merged, duplicates: emails.length - merged.length };\n}\n\n// ---------- 2. free rules: settle what doesn't need AI ----------\nconst OTP = /(one-time password|verification code|\\botp is\\b|login code)/i;\nfunction freeRules(m) {\n  if (m.folder === 'spam') return null;                                   // spam folders always get a second look\n  if (m.you_replied_after) return { category: 'fyi', why: 'You already replied in this thread', by: 'rule' };\n  if (m.tab === 'promotions' || m.tab === 'social') return { category: 'junk', why: `Gmail ${m.tab} tab`, by: 'rule' };\n  if (m.unsubscribe && !m.known_sender) return { category: 'junk', why: 'Mailing list from a sender you never wrote to', by: 'rule' };\n  if (/^(no-?reply|noreply)@/i.test(m.from_email) && OTP.test(m.subject + ' ' + m.body)) return { category: 'junk', why: 'One-time code', by: 'rule' };\n  return null;\n}\n\nfunction splitWork(emails) {\n  const { merged, duplicates } = mergeAccounts(emails);\n  const decided = [], forAI = [];\n  for (const m of merged) { const r = freeRules(m); if (r) decided.push({ ...m, ...r }); else forAI.push(m); }\n  return { merged, decided, forAI, duplicates };\n}\n\n// What the AI sees: the email plus facts the code already knows. Never the answer key.\nconst forPrompt = m => ({ id: m.id, account: m.account, folder: m.folder, gmail_tab: m.tab, from: `${m.from_name} <${m.from_email}>`,\n  subject: m.subject, body: m.body, you_have_written_to_this_sender: !!m.known_sender,\n  sender_also_in_your_inbox: !!m.sender_also_in_inbox, wrote_to_how_many_of_your_accounts: m.wrote_to_accounts });\n\n\n// ---------- n8n glue: Merge accounts + free rules ----------\n// Your accounts: change tone and sign-off here.\nconst ACCOUNTS = {\"personal\": {\"address\": \"riya.personal@mail.example\", \"sign_off\": \"Riya\", \"tone\": \"warm and casual, like texting family or friends\"}, \"consulting\": {\"address\": \"riya.consulting@mail.example\", \"sign_off\": \"Riya Kapoor\\nIndependent Analytics Consultant\", \"tone\": \"professional, short and clear\"}, \"shop\": {\"address\": \"hello.diyaandwick@mail.example\", \"sign_off\": \"Riya\\nDiya & Wick (handmade candles)\", \"tone\": \"friendly and helpful, like a small shop owner\"}};\nconst rows = $('Read the 3 mock mailboxes').all().map(i => i.json);\n// The answer key ('expected') is deliberately NOT copied: the agent never sees it.\nconst emails = rows.map(r => ({ id: r.email_id, account: r.account, folder: r.folder, tab: r.tab, from_name: r.from_name, from_email: r.from_email,\n  subject: r.subject, body: r.body, received_at: r.received_at, unsubscribe: !!r.unsubscribe, known_sender: !!r.known_sender,\n  you_replied_after: !!r.you_replied_after, message_key: r.message_key || null }));\nconst w = splitWork(emails);\nreturn [{ json: { accounts: ACCOUNTS, total: emails.length, duplicates: w.duplicates, decided: w.decided, forAI: w.forAI,\n  prompt: JSON.stringify(w.forAI.map(forPrompt)) } }];\n"
+      }
+    },
+    {
+      "id": "06585c88-d17a-4c28-a636-e6715c3e33b6",
+      "name": "Haiku sorts what rules could not",
+      "type": "@n8n/n8n-nodes-langchain.anthropic",
+      "typeVersion": 1,
+      "position": [
+        896,
+        0
+      ],
+      "parameters": {
+        "resource": "text",
+        "operation": "message",
+        "simplify": false,
+        "modelId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "claude-haiku-5-5"
+        },
+        "messages": {
+          "values": [
+            {
+              "role": "user",
+              "content": "=EMAILS:\n{{ $json.prompt }}"
+            }
+          ]
+        },
+        "options": {
+          "maxTokens": 4096,
+          "temperature": 0,
+          "system": "You sort emails for one person who has several email accounts. For each email decide one category:\nreply = a real person or business is waiting for an answer or decision from them.\nimportant = no reply needed, but they must know or act (money in or out, due dates, account problems from the real company).\nfyi = worth seeing, no action.\njunk = marketing, newsletters, notifications, cold sales, or spam they don't need.\nscam = tries to get money, card details, a login or an OTP through urgency, a lookalike domain or a fake fee.\nEmails in the spam folder may be real: judge them on content. Real companies send from their own domain; a lookalike domain (zero for O, extra words like -verify, -update) is a scam.\nReturn ONLY a JSON array, one object per email: {\"id\": \"...\", \"category\": \"...\", \"why\": \"max 12 words\"}."
+        }
+      },
+      "credentials": {
+        "anthropicApi": {
+          "name": "Anthropic account"
+        }
+      }
+    },
+    {
+      "id": "629517f2-d833-42ce-b330-2ccdf87957c2",
+      "name": "Check the sorting",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1120,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Agent 6: One Inbox (12 Agents in 12 Weeks). Full library with tests: agent/core.js in the repo.\nconst CATS = ['reply', 'important', 'fyi', 'junk', 'scam'];\nconst LABEL = { reply: 'Agent/Reply', important: 'Agent/Important', fyi: 'Agent/FYI', junk: 'Agent/Junk', scam: 'Agent/Scam?' };\nconst ms = s => Date.parse(s);\nconst domainOf = e => String(e).split('@')[1] || '';\n\n// ---------- 3. read the AI's answer safely ----------\nfunction parseJSONArray(text) {\n  const s = String(text || '');\n  const a = s.indexOf('['), b = s.lastIndexOf(']');\n  if (a < 0 || b < a) return [];\n  try { const v = JSON.parse(s.slice(a, b + 1)); return Array.isArray(v) ? v : []; } catch (e) { return []; }\n}\n\n// Apply the AI's sorting with guard rails the AI can't override.\nfunction applySorting(forAI, aiText) {\n  const ans = new Map(parseJSONArray(aiText).filter(x => x && x.id).map(x => [String(x.id), x]));\n  const guards = [];\n  const out = forAI.map(m => {\n    const a = ans.get(m.id);\n    let category = a && CATS.includes(String(a.category).toLowerCase()) ? String(a.category).toLowerCase() : null;\n    let why = a && a.why ? String(a.why).slice(0, 120) : '';\n    if (!category) { category = 'fyi'; why = 'AI gave no clear answer: left for you to look at'; guards.push({ id: m.id, guard: 'no clear AI answer -> FYI' }); }\n    if ((category === 'junk' || category === 'scam') && m.known_sender) { // never bin someone you've written to\n      guards.push({ id: m.id, guard: `AI said ${category} for a sender you've written to -> FYI` });\n      category = 'fyi'; why = 'You have written to this sender before, so it was not binned';\n    }\n    return { ...m, category, why, by: 'ai' };\n  });\n  return { sorted: out, guards };\n}\n\n// One person chasing you on two accounts = one reply, not two. The draft goes from the account they know you on.\nfunction groupChasers(items) {\n  const bySender = new Map();\n  items.filter(m => m.category === 'reply').forEach(m => { const l = bySender.get(m.from_email) || []; l.push(m); bySender.set(m.from_email, l); });\n  for (const list of bySender.values()) {\n    if (list.length < 2) continue;\n    list.sort((a, b) => (b.known_sender - a.known_sender) || (ms(a.received_at) - ms(b.received_at)));\n    const [main, ...rest] = list;\n    main.chased_on = [...new Set(list.flatMap(m => m.accounts))];\n    main.related_ids = rest.map(m => m.id);\n    main.chase_bodies = rest.map(m => m.body);\n    rest.forEach(m => { m.covered_by = main.id; });\n  }\n  return items;\n}\n\nconst draftInput = (m, accounts) => ({ id: m.id, reply_from_account: m.reply_from, tone: accounts[m.reply_from].tone, sign_off: accounts[m.reply_from].sign_off,\n  from: m.from_name, subject: m.subject, email: m.body,\n  note: m.chase_bodies && m.chase_bodies.length ? `They chased you about this on another account too: \"${m.chase_bodies.join(' / ')}\". Apologise briefly for the delay.` : '' });\nconst aiText = j => j.merged_response || (Array.isArray(j.content) ? j.content.map(c => c.text || '').join('\\n') : '') || j.text || '';\n\n// ---------- n8n glue: Check the sorting ----------\nconst prev = $('Merge accounts + free rules').first().json;\nconst ai = $input.first().json;\nconst { sorted, guards } = applySorting(prev.forAI, aiText(ai));\nconst items = groupChasers([...prev.decided, ...sorted]);\nconst replies = items.filter(m => m.category === 'reply' && !m.covered_by);\nreturn [{ json: { accounts: prev.accounts, items, guards, replies, draft_prompt: JSON.stringify(replies.map(m => draftInput(m, prev.accounts))),\n  usage_sort: ai.usage || null } }];\n"
+      }
+    },
+    {
+      "id": "27dc0716-82a5-4c74-b351-245e67ad82a8",
+      "name": "Haiku drafts the replies",
+      "type": "@n8n/n8n-nodes-langchain.anthropic",
+      "typeVersion": 1,
+      "position": [
+        1344,
+        0
+      ],
+      "parameters": {
+        "resource": "text",
+        "operation": "message",
+        "simplify": false,
+        "modelId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "claude-haiku-5-5"
+        },
+        "messages": {
+          "values": [
+            {
+              "role": "user",
+              "content": "=REPLIES TO DRAFT:\n{{ $json.draft_prompt }}"
+            }
+          ]
+        },
+        "options": {
+          "maxTokens": 4096,
+          "temperature": 0.3,
+          "system": "You write short reply drafts that the owner will review before sending. Rules:\n- Match the tone given for the account and end with the given sign-off.\n- Answer what was asked. Never promise a price, date, time, amount or quantity that is not in the email.\n  Where the owner must decide or fill in a figure, write a placeholder in square brackets, e.g. [price per box] or [yes/no].\n- No numbers anywhere except ones copied from the email itself.\n- Under 80 words, no subject line, no emojis.\nReturn ONLY a JSON array: [{\"id\": \"...\", \"draft\": \"...\"}]. Use \\n for line breaks."
+        }
+      },
+      "credentials": {
+        "anthropicApi": {
+          "name": "Anthropic account"
+        }
+      }
+    },
+    {
+      "id": "bffef616-4212-4834-ad04-5799e12de56c",
+      "name": "Check drafts + plan mailbox changes",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1568,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Agent 6: One Inbox (12 Agents in 12 Weeks). Full library with tests: agent/core.js in the repo.\nconst CATS = ['reply', 'important', 'fyi', 'junk', 'scam'];\nconst LABEL = { reply: 'Agent/Reply', important: 'Agent/Important', fyi: 'Agent/FYI', junk: 'Agent/Junk', scam: 'Agent/Scam?' };\nconst ms = s => Date.parse(s);\nconst domainOf = e => String(e).split('@')[1] || '';\n\n// ---------- 3. read the AI's answer safely ----------\nfunction parseJSONArray(text) {\n  const s = String(text || '');\n  const a = s.indexOf('['), b = s.lastIndexOf(']');\n  if (a < 0 || b < a) return [];\n  try { const v = JSON.parse(s.slice(a, b + 1)); return Array.isArray(v) ? v : []; } catch (e) { return []; }\n}\n\n// Apply the AI's sorting with guard rails the AI can't override.\nfunction applySorting(forAI, aiText) {\n  const ans = new Map(parseJSONArray(aiText).filter(x => x && x.id).map(x => [String(x.id), x]));\n  const guards = [];\n  const out = forAI.map(m => {\n    const a = ans.get(m.id);\n    let category = a && CATS.includes(String(a.category).toLowerCase()) ? String(a.category).toLowerCase() : null;\n    let why = a && a.why ? String(a.why).slice(0, 120) : '';\n    if (!category) { category = 'fyi'; why = 'AI gave no clear answer: left for you to look at'; guards.push({ id: m.id, guard: 'no clear AI answer -> FYI' }); }\n    if ((category === 'junk' || category === 'scam') && m.known_sender) { // never bin someone you've written to\n      guards.push({ id: m.id, guard: `AI said ${category} for a sender you've written to -> FYI` });\n      category = 'fyi'; why = 'You have written to this sender before, so it was not binned';\n    }\n    return { ...m, category, why, by: 'ai' };\n  });\n  return { sorted: out, guards };\n}\n\n// ---------- 4. reply drafts: the AI writes, the code checks it didn't invent numbers ----------\nconst numbersIn = s => (String(s).replace(/\\[[^\\]]*\\]/g, ' ').match(/\\d[\\d,]*(\\.\\d+)?/g) || []).map(x => x.replace(/,/g, '')).map(Number);\nfunction checkDraft(email, draft) {\n  const allowed = new Set(numbersIn(email.subject + ' ' + email.body + ' ' + email.from_name + ' ' + (email.chase_bodies || []).join(' ')));\n  const added = numbersIn(draft).filter(n => !allowed.has(n));\n  return { ok: String(draft || '').trim().length > 20 && added.length === 0, added };\n}\nconst firstName = n => String(n).replace(/\\(.*\\)/, '').trim().split(/\\s+/)[0];\nfunction applyDrafts(replies, aiText, accounts) {\n  const ans = new Map(parseJSONArray(aiText).filter(x => x && x.id).map(x => [String(x.id), String(x.draft || '')]));\n  return replies.map(m => {\n    const draft = ans.get(m.id) || '';\n    const chk = checkDraft(m, draft);\n    if (chk.ok) return { ...m, draft, draft_held: false };\n    const sign = accounts[m.reply_from].sign_off;\n    return { ...m, draft_held: true, draft_problem: chk.added.length ? `added ${chk.added.join(', ')}, which isn't in the email` : 'no usable draft',\n      draft: `Hi ${firstName(m.from_name)},\\n\\nThanks for your email. [Your reply]\\n\\n${sign}` };\n  });\n}\n\n// ---------- 5. what changes in each mailbox (labels, stars, drafts; spam only if the owner confirmed) ----------\nfunction plannedChanges(items, ownerLabels) {\n  const confirmed = new Set(ownerLabels.filter(l => l.label === 'Confirm-Scam').map(l => l.email_id));\n  const changes = [];\n  const moved = [];\n  for (const m of items) {\n    for (const c of m.copies) {\n      if (m.folder === 'spam' && (m.category === 'junk' || m.category === 'scam')) continue; // already where it belongs\n      changes.push({ account: c.account, email_id: c.id, change: 'add label', detail: LABEL[m.category] });\n      if (m.folder === 'spam') changes.push({ account: c.account, email_id: c.id, change: 'add label', detail: 'Agent/Rescued' });\n      if (m.category === 'important') changes.push({ account: c.account, email_id: c.id, change: 'star', detail: '' });\n      if (m.category === 'scam' && confirmed.has(c.id)) { changes.push({ account: c.account, email_id: c.id, change: 'move to spam', detail: 'you added Confirm-Scam' }); moved.push(m.id); }\n    }\n    if (m.category === 'reply' && m.draft && !m.covered_by) changes.push({ account: m.reply_from, email_id: m.reply_copy_id, change: 'save draft', detail: m.draft_held ? 'placeholder (AI draft held back)' : 'reply draft' });\n  }\n  return { changes, moved };\n}\n\nconst aiText = j => j.merged_response || (Array.isArray(j.content) ? j.content.map(c => c.text || '').join('\\n') : '') || j.text || '';\n\n// ---------- n8n glue: Check drafts + plan mailbox changes ----------\nconst s = $('Check the sorting').first().json;\nconst ai = $input.first().json;\nconst owner = $('Read your Confirm-Scam labels').all().map(i => i.json).filter(l => l.email_id);\nconst drafted = applyDrafts(s.replies, aiText(ai), s.accounts);\nconst byId = new Map(drafted.map(d => [d.id, d]));\nconst items = s.items.map(m => byId.get(m.id) || m);\nconst plan = plannedChanges(items, owner);\nconst run_id = String($execution.id);\nreturn [{ json: { run_id, accounts: s.accounts, items, moved: plan.moved, guards: s.guards,\n  changes: plan.changes.map(c => ({ run_id, ...c })),\n  drafts: drafted.map(d => ({ id: d.id, save_in: d.reply_from, to: d.from_name, subject: 'Re: ' + d.subject, draft: d.draft, held_back: d.draft_held, problem: d.draft_problem || '' })),\n  usage: { sort: s.usage_sort, draft: ai.usage || null } } }];\n"
+      }
+    },
+    {
+      "id": "b6306129-b2f8-4478-8417-24191d85ea00",
+      "name": "Build the combined summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1792,
+        -112
+      ],
+      "parameters": {
+        "jsCode": "// Agent 6: One Inbox (12 Agents in 12 Weeks). Full library with tests: agent/core.js in the repo.\nconst CATS = ['reply', 'important', 'fyi', 'junk', 'scam'];\nconst LABEL = { reply: 'Agent/Reply', important: 'Agent/Important', fyi: 'Agent/FYI', junk: 'Agent/Junk', scam: 'Agent/Scam?' };\nconst ms = s => Date.parse(s);\nconst domainOf = e => String(e).split('@')[1] || '';\n\n// ---------- 6. the one combined summary ----------\nconst esc = s => String(s).replace(/[&<>\"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;' })[c]);\nfunction waiting(m, now) { const h = Math.round((ms(now) - ms(m.received_at)) / 36e5); return h >= 48 ? `${Math.floor(h / 24)} days` : `${h} h`; }\nfunction buildSummary(items, ctx) {\n  const now = ctx.now, moved = new Set(ctx.moved || []);\n  const tag = m => m.accounts.map(a => `<span style=\"background:#ece6db;border-radius:4px;padding:1px 6px;font-size:12px;margin-right:4px\">${esc(a)}</span>`).join('');\n  const line = (m, extra = '') => `<li style=\"margin:0 0 12px\"><div>${tag(m)}<b>${esc(m.from_name)}</b>: ${esc(m.subject)}</div><div style=\"color:#5b574f;font-size:13px\">${esc(m.why)}${extra}</div></li>`;\n  const reply = items.filter(m => m.category === 'reply' && !m.covered_by).sort((a, b) => ms(a.received_at) - ms(b.received_at));\n  const rescued = items.filter(m => m.folder === 'spam' && ['reply', 'important', 'fyi'].includes(m.category));\n  const important = items.filter(m => m.category === 'important');\n  const scams = items.filter(m => m.category === 'scam' && m.folder === 'inbox' && !moved.has(m.id));\n  const movedItems = items.filter(m => moved.has(m.id));\n  const junk = items.filter(m => m.category === 'junk' || (m.folder === 'spam' && m.category === 'scam'));\n  const fyi = items.filter(m => m.category === 'fyi');\n  const accounts = Object.keys(ctx.accounts);\n  const junkBy = accounts.map(a => `${junk.filter(m => m.accounts.includes(a)).length} in ${a}`).join(', ');\n  const sec = (title, list, colour = '#1c1b19') => list ? `<h3 style=\"margin:22px 0 8px;color:${colour}\">${title}</h3><ol style=\"padding-left:20px;margin:0\">${list}</ol>` : '';\n  const replyList = reply.map(m => line(m, ` · waiting ${waiting(m, now)}${m.chased_on ? ` · <b>chased you on ${m.chased_on.length} accounts (${esc(m.chased_on.join(' + '))})</b>` : ''}${m.folder === 'spam' ? ' · <b>was in spam</b>' : ''} · draft saved in <b>${esc(m.reply_from)}</b>${m.draft_held ? ' (placeholder: AI draft ' + esc(m.draft_problem) + ')' : ''}`)).join('');\n  const html = `<div style=\"font-family:Arial,sans-serif;max-width:640px;color:#1c1b19\">\n<p style=\"color:#a1502a;font-weight:700;letter-spacing:.08em;font-size:12px;margin:0\">ONE INBOX · ${accounts.length} ACCOUNTS · ${esc(new Date(ms(now)).toISOString().slice(0, 10))}</p>\n<h1 style=\"margin:6px 0 4px;font-size:26px\">${reply.length} emails need a reply</h1>\n<p style=\"color:#5b574f;margin:0\">${ctx.total} emails read across ${accounts.join(', ')}. ${rescued.length} pulled out of spam. ${scams.length} suspected scam${scams.length === 1 ? '' : 's'} waiting for you. ${junk.length} cleared.</p>\n${sec('1. Needs a reply (oldest first)', replyList)}\n${sec('2. Important, no reply needed', important.map(m => line(m, ' · starred')).join(''))}\n${sec('3. Rescued from spam', rescued.map(m => line(m)).join(''), '#4d7a4f')}\n${sec('4. Suspected scams: nothing moves until you confirm', scams.map(m => line(m, ' · add the label <b>Confirm-Scam</b> in Gmail and the next run moves it to spam')).join(''), '#a1502a')}\n${movedItems.length ? sec('Moved to spam because you confirmed', movedItems.map(m => line(m)).join('')) : ''}\n<h3 style=\"margin:22px 0 8px\">5. Cleared</h3><p style=\"margin:0;color:#5b574f\">${junk.length} labelled Agent/Junk (${junkBy}). ${fyi.length} labelled Agent/FYI. Nothing was deleted, archived or sent.</p>\n<p style=\"font-size:12px;color:#8a857b;margin-top:22px\">Sorted by rules first (${ctx.byRule} emails, free), then Claude Haiku for the ${ctx.byAI} the rules couldn't settle. Drafts are saved, never sent. Agent 6 of 12 Agents in 12 Weeks.</p></div>`;\n  return { html, counts: { total: ctx.total, reply: reply.length, important: important.length, rescued: rescued.length, scams_waiting: scams.length, moved_to_spam: movedItems.length, junk: junk.length, fyi: fyi.length } };\n}\n\n\n// ---------- n8n glue: Build the combined summary ----------\nconst RUN_TIME = '2026-12-08T07:30:00+05:30'; // demo clock: the mock inbox is frozen at this time. Use new Date().toISOString() for real mail.\nconst p = $('Check drafts + plan mailbox changes').first().json;\nconst m = $('Merge accounts + free rules').first().json;\nconst s = buildSummary(p.items, { now: RUN_TIME, accounts: p.accounts, total: m.total, byRule: m.decided.length, byAI: m.forAI.length, moved: p.moved });\nreturn [{ json: { subject: `One Inbox: ${s.counts.reply} to reply, ${s.counts.rescued} rescued from spam, ${s.counts.scams_waiting} suspected scams`, html: s.html, counts: s.counts } }];\n"
+      }
+    },
+    {
+      "id": "4e850e75-c8aa-4a21-840d-f4ac8294497b",
+      "name": "Scorecard (demo answer key)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2016,
+        -112
+      ],
+      "parameters": {
+        "jsCode": "// Agent 6: One Inbox (12 Agents in 12 Weeks). Full library with tests: agent/core.js in the repo.\n// ---------- 7. scorecard against the answer key (demo only) ----------\nfunction scorecard(items, emails) {\n  const key = new Map(emails.map(e => [e.id, e.expected]));\n  const ok = (exp, got, folder) => exp === got || (folder === 'spam' && exp === 'junk' && got === 'scam');\n  const rows = items.map(m => ({ id: m.id, expected: key.get(m.id), got: m.category, folder: m.folder, by: m.by, right: ok(key.get(m.id), m.category, m.folder) }));\n  const real = rows.filter(r => ['reply', 'important', 'fyi'].includes(r.expected));\n  const wronglyBinned = real.filter(r => r.got === 'junk' || r.got === 'scam');\n  const needReply = rows.filter(r => r.expected === 'reply');\n  const realInSpam = rows.filter(r => r.folder === 'spam' && ['reply', 'important', 'fyi'].includes(r.expected));\n  const scams = rows.filter(r => r.expected === 'scam');\n  return {\n    unique_emails: rows.length,\n    correct: rows.filter(r => r.right).length,\n    real_emails_wrongly_binned: wronglyBinned.length, wrongly_binned_ids: wronglyBinned.map(r => r.id),\n    replies_caught: needReply.filter(r => r.got === 'reply').length, replies_expected: needReply.length,\n    missed_replies: needReply.filter(r => r.got !== 'reply').map(r => `${r.id} (got ${r.got})`),\n    rescued_from_spam: realInSpam.filter(r => ['reply', 'important', 'fyi'].includes(r.got)).length, real_in_spam: realInSpam.length,\n    scams_flagged: scams.filter(r => r.got === 'scam').length, scams_planted: scams.length,\n    wrong: rows.filter(r => !r.right).map(r => `${r.id}: expected ${r.expected}, got ${r.got} (${r.by})`),\n  };\n}\n\n\n// ---------- n8n glue: Scorecard (demo answer key only) ----------\nconst p = $('Check drafts + plan mailbox changes').first().json;\nconst key = $('Read the 3 mock mailboxes').all().map(i => ({ id: i.json.email_id, expected: i.json.expected }));\nconst sc = scorecard(p.items, key);\nconst u = p.usage || {}; const tok = k => ((u.sort || {})[k] || 0) + ((u.draft || {})[k] || 0);\nreturn [{ json: { ...sc, guards_fired: p.guards, drafts_held_back: p.drafts.filter(d => d.held_back).map(d => `${d.id}: ${d.problem}`),\n  tokens: { input: tok('input_tokens'), output: tok('output_tokens') }, summary: $input.first().json.counts } }];\n"
+      }
+    },
+    {
+      "id": "617b3977-8bb3-41a6-9230-6e137eab7d36",
+      "name": "One row per mailbox change",
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1.1,
+      "position": [
+        1792,
+        112
+      ],
+      "parameters": {
+        "fieldToSplitOut": "changes"
+      }
+    },
+    {
+      "id": "716131bc-06bf-4958-aa53-aee749835cd8",
+      "name": "Apply to mock mailboxes (stand-in for Gmail)",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        2016,
+        112
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "insert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "agent6_mailbox_changes"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "run_id": "={{ $json.run_id }}",
+            "account": "={{ $json.account }}",
+            "email_id": "={{ $json.email_id }}",
+            "change": "={{ $json.change }}",
+            "detail": "={{ $json.detail }}"
+          },
+          "schema": [
+            {
+              "id": "run_id",
+              "displayName": "run_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "account",
+              "displayName": "account",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "email_id",
+              "displayName": "email_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "change",
+              "displayName": "change",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "detail",
+              "displayName": "detail",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {
+          "optimizeBulk": true
+        }
+      }
+    },
+    {
+      "id": "c71335a1-6fc2-4cdc-9759-d5b2c4f292ee",
+      "name": "Read me",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        416,
+        -320
+      ],
+      "parameters": {
+        "color": 7,
+        "width": 832,
+        "height": 260,
+        "content": "## Agent 6: One Inbox (mock data)\nReads 3 mock mailboxes (personal, consulting, shop) incl. spam folders.\n1. Free rules settle what they can.\n2. Claude Haiku sorts the rest; guard rails stop it binning anyone you have written to.\n3. Haiku drafts replies; code holds back any draft that invents a number.\n4. Labels, stars and drafts go to a stand-in table. Nothing is sent or deleted.\n5. Suspected scams move to spam only after you add the Confirm-Scam label.\nSetup: README.md in the repo."
+      }
+    }
+  ],
+  "connections": {
+    "Run triage": {
+      "main": [
+        [
+          {
+            "node": "Read your Confirm-Scam labels",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read your Confirm-Scam labels": {
+      "main": [
+        [
+          {
+            "node": "Read the 3 mock mailboxes",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read the 3 mock mailboxes": {
+      "main": [
+        [
+          {
+            "node": "Merge accounts + free rules",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge accounts + free rules": {
+      "main": [
+        [
+          {
+            "node": "Haiku sorts what rules could not",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Haiku sorts what rules could not": {
+      "main": [
+        [
+          {
+            "node": "Check the sorting",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check the sorting": {
+      "main": [
+        [
+          {
+            "node": "Haiku drafts the replies",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Haiku drafts the replies": {
+      "main": [
+        [
+          {
+            "node": "Check drafts + plan mailbox changes",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check drafts + plan mailbox changes": {
+      "main": [
+        [
+          {
+            "node": "Build the combined summary",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "One row per mailbox change",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build the combined summary": {
+      "main": [
+        [
+          {
+            "node": "Scorecard (demo answer key)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "One row per mailbox change": {
+      "main": [
+        [
+          {
+            "node": "Apply to mock mailboxes (stand-in for Gmail)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}
